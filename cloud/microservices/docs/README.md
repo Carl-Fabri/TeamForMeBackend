@@ -44,3 +44,5 @@ Documentación de las otras soluciones:
 ## Despliegue
 - [Guía de levantamiento con Azure for Students](despliegue/GUIA-AZURE-STUDENTS.md)
 - [Documento de lanzamiento](despliegue/LANZAMIENTO.md)
+- [Sistema lanzado: sistemas operativos, orquestación, CI/CD y nginx](despliegue/SISTEMA-LANZADO.md)
+- [Despliegue continuo con GitHub Actions](despliegue/CI-CD-GITHUB-ACTIONS.md)
