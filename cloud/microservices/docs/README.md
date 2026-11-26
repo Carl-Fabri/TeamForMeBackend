@@ -45,4 +45,5 @@ Documentación de las otras soluciones:
 - [Guía de levantamiento con Azure for Students](despliegue/GUIA-AZURE-STUDENTS.md)
 - [Documento de lanzamiento](despliegue/LANZAMIENTO.md)
 - [Sistema lanzado: sistemas operativos, orquestación, CI/CD y nginx](despliegue/SISTEMA-LANZADO.md)
+- [Plan de contingencia para la persistencia de datos](despliegue/PLAN-CONTINGENCIA-DATOS.md)
 - [Despliegue continuo con GitHub Actions](despliegue/CI-CD-GITHUB-ACTIONS.md)
