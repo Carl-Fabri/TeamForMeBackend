@@ -39,6 +39,21 @@ internalApi.MapPost("/teams/{teamId}/reserve", (string teamId, TeamStore store) 
 internalApi.MapPost("/teams/{teamId}/release", (string teamId, TeamStore store) =>
     store.Release(teamId) ? Results.NoContent() : Results.NotFound());
 
+// Copias de seguridad (plan de contingencia, fase 1): estado completo de los equipos.
+internalApi.MapGet("/export", (TeamStore store) =>
+    Results.Ok(BackupEnvelope<TeamState>.Create("ms-teams", store.Snapshot())));
+
+internalApi.MapPost("/import", (BackupEnvelope<TeamState> backup, TeamStore store) =>
+{
+    var error = backup.ValidateFor("ms-teams") ?? TeamStore.Validate(backup.Items);
+    if (error is not null)
+    {
+        return Results.BadRequest(new { error = "invalid_backup", message = error });
+    }
+    store.Restore(backup.Items);
+    return Results.Ok(new { restored = backup.Items.Count, exportedAt = backup.ExportedAt });
+});
+
 app.Run();
 
 public sealed record TeamMember(string UserId, string Initials, string AvatarColor);
@@ -144,6 +159,53 @@ public sealed class TeamStore
             return true;
         }
     }
+
+    /// <summary>Copia del estado actual (objetos nuevos: modificarla no altera el store).</summary>
+    public IReadOnlyList<TeamState> Snapshot()
+    {
+        lock (_gate)
+        {
+            return _teams.Values.Select(Clone).ToList();
+        }
+    }
+
+    /// <summary>Error de validación de una copia, o null si se puede restaurar.</summary>
+    public static string? Validate(IReadOnlyList<TeamState> teams)
+    {
+        if (teams.Select(t => t.Id).Distinct().Count() != teams.Count)
+        {
+            return "Hay equipos con el mismo id.";
+        }
+        var invalid = teams.FirstOrDefault(t => t.Capacity < 1 || t.Filled < 0 || t.Filled > t.Capacity);
+        return invalid is null ? null : $"El equipo '{invalid.Id}' tiene un aforo inválido ({invalid.Filled}/{invalid.Capacity}).";
+    }
+
+    /// <summary>Reemplaza todo el estado por la copia (atómico respecto a reservas y liberaciones).</summary>
+    public void Restore(IReadOnlyList<TeamState> teams)
+    {
+        lock (_gate)
+        {
+            _teams.Clear();
+            foreach (var t in teams)
+            {
+                _teams[t.Id] = Clone(t);
+                Publish(t);
+            }
+        }
+    }
+
+    private static TeamState Clone(TeamState t) => new()
+    {
+        Id = t.Id,
+        EventId = t.EventId,
+        Name = t.Name,
+        Tag = t.Tag,
+        Capacity = t.Capacity,
+        Filled = t.Filled,
+        IsPrivate = t.IsPrivate,
+        Members = t.Members.ToList(),
+        AlwaysRejects = t.AlwaysRejects,
+    };
 
     private static void Publish(TeamState t)
     {

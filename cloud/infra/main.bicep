@@ -89,6 +89,15 @@ module registry 'modules/registry.bicep' = {
   }
 }
 
+// Copias de seguridad diarias de los servicios con estado (plan de contingencia, fase 1).
+module backupStorage 'modules/backup-storage.bicep' = {
+  name: 'backup-storage'
+  params: {
+    location: location
+    name: take('st${prefix}bk${suffix}', 24)
+  }
+}
+
 // Referencia al vault para leer secretos en el despliegue (Key Vault reference de ARM).
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
   name: keyVaultName
@@ -148,6 +157,7 @@ output acrName string = registry.outputs.name
 output acrLoginServer string = registry.outputs.loginServer
 output keyVaultName string = keyVault.outputs.name
 output keyVaultUri string = keyVault.outputs.uri
+output backupStorageName string = backupStorage.outputs.name
 output identityClientId string = identity.outputs.clientId
 output gatewayUrl string = deployApps ? containerApps!.outputs.gatewayUrl : ''
 output grafanaUrl string = deployApps ? containerApps!.outputs.grafanaUrl : ''

@@ -25,6 +25,9 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     enabledForTemplateDeployment: true
     enableSoftDelete: true
     softDeleteRetentionInDays: 7
+    // Plan de contingencia (fase 1): un vault borrado no se puede purgar antes de 7 días, así
+    // siempre se puede recuperar con `az keyvault recover`. Es irreversible una vez activado.
+    enablePurgeProtection: true
     publicNetworkAccess: 'Enabled'
   }
 }

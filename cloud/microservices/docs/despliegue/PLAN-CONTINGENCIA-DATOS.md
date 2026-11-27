@@ -66,6 +66,27 @@ a desplegar**.
 | 1.5 Copia cifrada de los secretos | Guardar `secrets.local.json` en un gestor de contraseñas (no en Git, no en texto plano); ya están también en GitHub Secrets | E5, E4 |
 | 1.6 Alertas de crédito | Presupuesto de 20 USD con avisos al 50/80/100 % en Cost Management | E4 (verlo venir) |
 
+#### Estado de la Fase 1: implementada en el código
+| Acción | Implementación | Qué falta para que esté activa |
+|---|---|---|
+| 1.1 | `GET/POST /internal/export` y `/internal/import` en `ms-teams`, `ms-applications` y `ms-notifications`. Formato común `BackupEnvelope<T>` (`TeamForMe.Shared/BackupEnvelope.cs`): servicio, versión de formato, fecha e ítems. La importación valida la copia (servicio, versión, aforo, ids y estados) y responde 400 si no es válida. Pruebas en `tests/TeamForMe.Services.Tests` | Desplegar el backend (push a `master`) |
+| 1.2 | `.github/workflows/backup.yml`: diario a las 06:00 UTC y manual. Guarda el **artefacto `backup-<fecha>`** (90 días) y, si existe la cuenta, una copia en `stteamformebk*/backups/<fecha>/` (30 días). Scripts reutilizables: `cloud/scripts/backup/backup.ps1` y `restore.ps1` (modos `-Domain` para Azure y `-ComposeNetwork` para Docker Compose) | Desplegar el backend; la cuenta de almacenamiento se crea en la próxima ejecución de **Infra** |
+| 1.3 | Los workflows de despliegue de los dos repositorios publican además en `ghcr.io/carl-fabri/teamforme-<componente>:<tag>` | El próximo despliegue. Para hacer pull sin autenticación, marcar los paquetes como públicos en GitHub (*Packages → Package settings → Change visibility*) |
+| 1.4 | `enablePurgeProtection: true` en `cloud/infra/modules/keyvault.bicep` | La próxima ejecución de **Infra**. Es **irreversible**, y por eso R5 usa `az keyvault recover` en lugar de recrear el vault |
+| 1.5 | — (manual) | Guardar `cloud/infra/secrets.local.json` en un gestor de contraseñas |
+| 1.6 | — (manual) | Crear el presupuesto en *Cost Management → Budgets* |
+
+Uso rápido:
+```powershell
+$env:INTERNAL_API_KEY = (Get-Content cloud\infra\secrets.local.json | ConvertFrom-Json).internalApiKey
+```
+```powershell
+./cloud/scripts/backup/backup.ps1 -Domain greenfield-b6549157.centralus.azurecontainerapps.io
+```
+```powershell
+./cloud/scripts/backup/restore.ps1 -BackupDir backups\<fecha> -Domain greenfield-b6549157.centralus.azurecontainerapps.io
+```
+
 ### Fase 2 · Persistencia real (la que elimina E1)
 Mover el estado de memoria a una base de datos administrada con backup automático.
 
@@ -116,9 +137,12 @@ para cuando Azure entero no está disponible.
 
 ### R1 · Datos perdidos por reinicio (hoy, antes de la Fase 2)
 1. Confirmar la pérdida: `GET <gateway>/api/events/evt-hackcloud-2026/teams` muestra los cupos semilla.
-2. Si existe backup (Fase 1): `POST https://ms-teams.<dominio>/internal/import` con el JSON del
-   último artefacto de `backup.yml` y la cabecera `X-Internal-Key`. Repetir para applications y notifications.
-3. Sin backup: comunicar que las postulaciones de las últimas horas se perdieron y pedir que se repitan.
+2. Descargar el último backup: artefacto `backup-<fecha>` de la ejecución más reciente de
+   **Backup · datos** en GitHub (o la carpeta `backups/<fecha>/` del Blob Storage).
+3. Restaurar los tres servicios (reemplaza su estado actual):
+   `./cloud/scripts/backup/restore.ps1 -BackupDir <carpeta> -Domain <dominio del entorno>`
+   con `INTERNAL_API_KEY` definida. Cada servicio valida la copia y responde 400 si no es válida.
+4. Sin backup: comunicar que las postulaciones de las últimas horas se perdieron y pedir que se repitan.
 
 ### R2 · Despliegue defectuoso o datos corruptos
 1. Volver a la imagen anterior: `az containerapp update -n <app> -g rg-teamforme --image <registro>/<repo>:<tag-anterior>`.
@@ -140,7 +164,8 @@ para cuando Azure entero no está disponible.
 2. En cualquier equipo con Docker: clonar TeamForMeBackend y, dentro de `cloud/`, clonar el
    frontend en `TeamForMeFrontend/`. Crear `.env` con `INTERNAL_API_KEY` (desde el gestor de contraseñas).
 3. `docker compose up -d` (imágenes de GHCR, o `--build` si no hay registro disponible).
-4. Restaurar con `/internal/import` los tres JSON del backup.
+4. Restaurar los tres JSON del backup dentro de la red de compose:
+   `./scripts/backup/restore.ps1 -BackupDir <carpeta> -ComposeNetwork cloud_default`.
 5. `scripts/smoke-test.ps1` contra `http://localhost:<GATEWAY_PORT>` hasta obtener GO.
 6. Exponer temporalmente, si hace falta, con un túnel (por ejemplo, Cloudflare Tunnel) o una VM de
    otro proveedor.

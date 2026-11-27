@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Pruebas de los stores en memoria de los servicios con estado (exportación e importación
+       de copias de seguridad, plan de contingencia fase 1). -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MS.Teams\MS.Teams.csproj" />
+    <ProjectReference Include="..\..\src\MS.Applications\MS.Applications.csproj" />
+    <ProjectReference Include="..\..\src\MS.Notifications\MS.Notifications.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+</Project>

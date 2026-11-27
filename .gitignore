@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Scripts de copia de seguridad del plan de contingencia: no son carpetas "Backup*" de Visual Studio.
+# (Las copias que generan, en backups/, siguen ignoradas por la regla Backup*/.)
+!cloud/scripts/backup/

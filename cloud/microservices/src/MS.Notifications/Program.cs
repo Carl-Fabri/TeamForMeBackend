@@ -26,6 +26,21 @@ internalApi.MapPost("/notifications", (ApplicationResolvedEvent evt, Notificatio
     return Results.Created($"/users/{created.UserId}/notifications", created);
 });
 
+// Copias de seguridad (plan de contingencia, fase 1).
+internalApi.MapGet("/export", (NotificationStore store) =>
+    Results.Ok(BackupEnvelope<NotificationModel>.Create("ms-notifications", store.Snapshot())));
+
+internalApi.MapPost("/import", (BackupEnvelope<NotificationModel> backup, NotificationStore store) =>
+{
+    var error = backup.ValidateFor("ms-notifications") ?? NotificationStore.Validate(backup.Items);
+    if (error is not null)
+    {
+        return Results.BadRequest(new { error = "invalid_backup", message = error });
+    }
+    store.Restore(backup.Items);
+    return Results.Ok(new { restored = backup.Items.Count, exportedAt = backup.ExportedAt });
+});
+
 app.Run();
 
 public sealed record ApplicationResolvedEvent(string UserId, string ApplicationId, string TeamId, string Status);
@@ -56,4 +71,28 @@ public sealed class NotificationStore
 
     public IReadOnlyList<NotificationModel> ForUser(string userId) =>
         _byUser.TryGetValue(userId, out var queue) ? queue.Reverse().ToList() : [];
+
+    /// <summary>Todas las notificaciones, de la más antigua a la más reciente por usuario.</summary>
+    public IReadOnlyList<NotificationModel> Snapshot() =>
+        _byUser.Values.SelectMany(queue => queue).ToList();
+
+    /// <summary>Error de validación de una copia, o null si se puede restaurar.</summary>
+    public static string? Validate(IReadOnlyList<NotificationModel> items)
+    {
+        if (items.Any(n => n is null || string.IsNullOrWhiteSpace(n.Id) || string.IsNullOrWhiteSpace(n.UserId)))
+        {
+            return "Hay notificaciones sin id o sin usuario.";
+        }
+        return items.Select(n => n.Id).Distinct().Count() == items.Count ? null : "Hay notificaciones con el mismo id.";
+    }
+
+    /// <summary>Reemplaza todo el estado por la copia, conservando el orden cronológico.</summary>
+    public void Restore(IReadOnlyList<NotificationModel> items)
+    {
+        _byUser.Clear();
+        foreach (var n in items.OrderBy(n => n.CreatedAt, StringComparer.Ordinal))
+        {
+            _byUser.GetOrAdd(n.UserId, _ => new()).Enqueue(n);
+        }
+    }
 }

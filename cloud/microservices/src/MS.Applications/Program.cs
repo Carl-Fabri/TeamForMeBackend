@@ -63,6 +63,23 @@ app.MapGet("/applications/{id}", (string id, ApplicationStore store) =>
     .Produces<ApplicationModel>()
     .Produces(StatusCodes.Status404NotFound);
 
+// --- API interna: copias de seguridad (plan de contingencia, fase 1) ---
+var internalApi = app.MapInternalGroup();
+
+internalApi.MapGet("/export", (ApplicationStore store) =>
+    Results.Ok(BackupEnvelope<ApplicationStore.Entry>.Create("ms-applications", store.Snapshot())));
+
+internalApi.MapPost("/import", (BackupEnvelope<ApplicationStore.Entry> backup, ApplicationStore store) =>
+{
+    var error = backup.ValidateFor("ms-applications") ?? ApplicationStore.Validate(backup.Items);
+    if (error is not null)
+    {
+        return Results.BadRequest(new { error = "invalid_backup", message = error });
+    }
+    store.Restore(backup.Items);
+    return Results.Ok(new { restored = backup.Items.Count, exportedAt = backup.ExportedAt });
+});
+
 app.Run();
 
 public sealed record CreateApplicationInput(string TeamId, string FullName, string Email, string Role, string Motivation);
@@ -161,6 +178,40 @@ public sealed class ApplicationStore
             return true;
         }
         return false;
+    }
+
+    /// <summary>Copia del estado actual, incluidas las pendientes con su vencimiento.</summary>
+    public IReadOnlyList<Entry> Snapshot() => _entries.Values.ToList();
+
+    private static readonly string[] ValidStatuses = ["pending", "accepted", "rejected"];
+
+    /// <summary>Error de validación de una copia, o null si se puede restaurar.</summary>
+    public static string? Validate(IReadOnlyList<Entry> entries)
+    {
+        if (entries.Any(e => e?.Model is null || string.IsNullOrWhiteSpace(e.Model.Id)))
+        {
+            return "Hay postulaciones sin id.";
+        }
+        if (entries.Select(e => e.Model.Id).Distinct().Count() != entries.Count)
+        {
+            return "Hay postulaciones con el mismo id.";
+        }
+        var invalid = entries.FirstOrDefault(e => !ValidStatuses.Contains(e.Model.Status));
+        return invalid is null ? null : $"La postulación '{invalid.Model.Id}' tiene un estado inválido ('{invalid.Model.Status}').";
+    }
+
+    /// <summary>
+    /// Reemplaza todo el estado por la copia. Las pendientes conservan su vencimiento: si ya pasó,
+    /// el worker las resuelve en su siguiente ciclo.
+    /// </summary>
+    public void Restore(IReadOnlyList<Entry> entries)
+    {
+        _entries.Clear();
+        foreach (var e in entries)
+        {
+            _entries[e.Model.Id] = e;
+        }
+        Pending.Set(entries.Count(e => e.Model.Status == "pending"));
     }
 
     public sealed record Entry(ApplicationModel Model, DateTimeOffset DueAt, bool AlwaysRejects);

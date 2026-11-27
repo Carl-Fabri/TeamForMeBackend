@@ -1,0 +1,96 @@
+# Copia de seguridad diaria del estado de los servicios con datos en memoria
+# (plan de contingencia, fase 1: cloud/microservices/docs/despliegue/PLAN-CONTINGENCIA-DATOS.md).
+#
+#   GET /internal/export de ms-teams, ms-applications y ms-notifications
+#     → artefacto de GitHub (90 días)  ← la copia que sobrevive si Azure no está disponible
+#     → Blob Storage stteamformebk*/backups/<fecha>/  (si la cuenta existe; 30 días)
+#
+# Restaurar: cloud/scripts/backup/restore.ps1 (runbooks R1 y R4 del plan).
+name: Backup · datos
+
+on:
+  schedule:
+    - cron: "0 6 * * *"   # todos los días a las 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-teamforme' }}
+
+jobs:
+  backup:
+    name: Exportar y guardar
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Dominio del entorno de Container Apps
+        id: env
+        run: |
+          fqdn=$(az containerapp show -n ms-teams -g "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn -o tsv | tr -d '\r')
+          [ -n "$fqdn" ] || { echo "::error::No existe ms-teams en $RESOURCE_GROUP"; exit 1; }
+          echo "domain=${fqdn#ms-teams.}" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(date -u +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      - name: Exportar
+        shell: pwsh
+        env:
+          INTERNAL_API_KEY: ${{ secrets.INTERNAL_API_KEY }}
+        run: ./cloud/scripts/backup/backup.ps1 -Domain "${{ steps.env.outputs.domain }}" -OutputDir "backup/${{ steps.env.outputs.stamp }}"
+
+      - name: Guardar como artefacto de GitHub (fuera de Azure)
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-${{ steps.env.outputs.stamp }}
+          path: backup/${{ steps.env.outputs.stamp }}
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Copiar a Blob Storage (si existe la cuenta)
+        id: blob
+        run: |
+          account=$(az storage account list -g "$RESOURCE_GROUP" --query "[?starts_with(name, 'stteamformebk')].name | [0]" -o tsv | tr -d '\r')
+          if [ -z "$account" ]; then
+            echo "::notice::No hay cuenta de backups (se crea con Infra, fase 1). Solo se guardó el artefacto."
+            echo "account=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          key=$(az storage account keys list -g "$RESOURCE_GROUP" -n "$account" --query "[0].value" -o tsv)
+          echo "::add-mask::$key"
+          az storage blob upload-batch --account-name "$account" --account-key "$key" \
+            --destination backups --destination-path "${{ steps.env.outputs.stamp }}" \
+            --source "backup/${{ steps.env.outputs.stamp }}" --overwrite -o none
+          echo "account=$account" >> "$GITHUB_OUTPUT"
+
+      - name: Resumen
+        if: always()
+        env:
+          STAMP: ${{ steps.env.outputs.stamp }}
+          ACCOUNT: ${{ steps.blob.outputs.account }}
+        run: |
+          {
+            echo "### Copia de seguridad $STAMP"
+            echo "| Servicio | Elementos | Exportado |"
+            echo "|---|---|---|"
+            if [ -f "backup/$STAMP/manifest.json" ]; then
+              jq -r '.services | to_entries[] | "| \(.key) | \(.value.items // "error") | \(.value.exportedAt // .value.error) |"' "backup/$STAMP/manifest.json"
+            fi
+            echo
+            echo "- Artefacto de GitHub: **backup-$STAMP** (90 días), al pie de esta ejecución."
+            [ -n "$ACCOUNT" ] && echo "- Blob Storage: \`$ACCOUNT/backups/$STAMP/\` (30 días)."
+            echo "- Restaurar: \`cloud/scripts/backup/restore.ps1 -BackupDir <carpeta> -Domain <dominio>\`."
+          } >> "$GITHUB_STEP_SUMMARY"
