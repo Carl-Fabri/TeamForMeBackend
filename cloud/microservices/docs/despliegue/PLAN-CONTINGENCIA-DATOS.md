@@ -88,7 +88,7 @@ $env:INTERNAL_API_KEY = (Get-Content cloud\infra\secrets.local.json | ConvertFro
 ```
 
 ### Fase 2 · Persistencia real (la que elimina E1)
-Mover el estado de memoria a una base de datos administrada con backup automático.
+Mover el estado de memoria a una base de datos administrada con backup automático. Plan detallado de implementación: [PLAN-FASE2-COSMOS.md](PLAN-FASE2-COSMOS.md).
 
 **Opción recomendada: Azure Cosmos DB for NoSQL (nivel gratuito).**
 

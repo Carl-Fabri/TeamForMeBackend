@@ -46,4 +46,5 @@ Documentación de las otras soluciones:
 - [Documento de lanzamiento](despliegue/LANZAMIENTO.md)
 - [Sistema lanzado: sistemas operativos, orquestación, CI/CD y nginx](despliegue/SISTEMA-LANZADO.md)
 - [Plan de contingencia para la persistencia de datos](despliegue/PLAN-CONTINGENCIA-DATOS.md)
+- [Fase 2: migración del estado a Cosmos DB (plan)](despliegue/PLAN-FASE2-COSMOS.md)
 - [Despliegue continuo con GitHub Actions](despliegue/CI-CD-GITHUB-ACTIONS.md)
