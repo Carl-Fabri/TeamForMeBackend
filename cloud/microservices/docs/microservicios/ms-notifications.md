@@ -25,6 +25,10 @@ Notificación generada:
 `teamforme_notifications_created_total{type}`.
 
 ## Escalado y evolución
-1 réplica (estado en memoria). Evolución: suscribirse a un *topic* de Azure Service Bus
-(`application-resolved`), persistir en Cosmos DB con TTL y enviar correo con
+**Persistencia (fase 2):** con `Persistence:Provider=Cosmos`, contenedor `notifications`
+(partición `/userId`, TTL de 90 días) y 1–3 réplicas. Con `Memory` (por defecto), 1 réplica.
+El id es determinista (`ntf-<postulación>-<estado>`): si ms-applications reintenta el aviso, la
+notificación no se duplica (409 en Cosmos → se devuelve la existente).
+
+Evolución: suscribirse a un *topic* de Azure Service Bus (`application-resolved`) y enviar correo con
 **Azure Communication Services** (credenciales en Key Vault).

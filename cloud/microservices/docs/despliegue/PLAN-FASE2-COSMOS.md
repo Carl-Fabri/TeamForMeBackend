@@ -7,7 +7,26 @@ nueva o cada apagado borra equipos, postulaciones y notificaciones (escenario E1
 27/11/2026, al detener el sistema. Además, ms-teams, ms-applications y ms-notifications podrán
 escalar horizontalmente, porque hoy están fijos en 1 réplica.
 
-**Estado:** planificado, sin implementar.
+**Estado (29/11/2026):** **implementado en el código, sin activar en Azure.**
+
+| Pieza | Archivo | Estado |
+|---|---|---|
+| Persistencia compartida (`Persistence:Provider`, `CosmosClient` con identidad, health check, utilidades de consulta y reemplazo total) | `src/TeamForMe.Shared/Persistence.cs` | Compila |
+| ms-teams: `ITeamRepository`, `TeamStore` (memoria) y `CosmosTeamRepository` (reserva y liberación con patch condicional, semilla idempotente) | `src/MS.Teams/TeamRepository.cs`, `Program.cs` | Compila |
+| ms-applications: `IApplicationRepository`, `CosmosApplicationRepository` (worker multirréplica con patch condicional, métrica de pendientes por consulta) | `src/MS.Applications/ApplicationRepository.cs`, `Program.cs` | Compila |
+| ms-notifications: `INotificationRepository`, `CosmosNotificationRepository`, **id idempotente** `ntf-<postulación>-<estado>` (también en memoria) | `src/MS.Notifications/NotificationRepository.cs`, `Program.cs` | Compila |
+| Pruebas de contrato (memoria siempre; Cosmos con `COSMOS_TEST_ENDPOINT`), 10 reservas simultáneas, idempotencia, resolución única | `tests/TeamForMe.Services.Tests/RepositoryContractTests.cs` | Compilan; se ejecutan en la CI |
+| Bicep: cuenta con nivel gratuito, base compartida de 1000 RU/s, 3 contenedores, rol de datos; variables y escalado 1–3 en las apps | `cloud/infra/modules/cosmos.bicep`, `main.bicep` (`deployCosmos`), `containerapps.bicep` | `bicep build` OK |
+| `infra.yml`: entrada `deploy_cosmos` (por defecto `true`) | `.github/workflows/infra.yml` | YAML válido |
+
+Sin `Persistence:Provider` todo sigue en memoria: Docker Compose y un `deploy.yml` (que solo
+cambia la imagen) se comportan igual que antes. Cosmos se activa al ejecutar **Infra**.
+
+> **Bloqueo actual:** la suscripción *Azure for Students* está **deshabilitada** (`state: Disabled`,
+> solo lectura). `az deployment group validate` responde `ReadOnlyDisabledSubscription`. Es el
+> escenario **E4** del plan de contingencia: no se puede crear ni desplegar nada hasta reactivarla
+> (renovación de Azure for Students o paso a pago por uso). Mientras tanto aplica el runbook R4
+> (Docker Compose fuera de Azure con las imágenes de GHCR).
 
 **Requisito previo:** fusionar antes en `master` la rama `feature/algoritmos-infraestructura-azure`
 (Fase 1). La migración de datos reutiliza sus endpoints `/internal/export` e `/internal/import`.

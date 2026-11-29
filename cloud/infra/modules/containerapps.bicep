@@ -21,6 +21,12 @@ param existingEnvironmentName string = ''
 @description('Revisiones múltiples en ms-events (canary). false en entornos express, que no lo admiten.')
 param multipleRevisions bool = false
 
+@description('Endpoint de Cosmos DB (fase 2). Vacío = ms-teams, ms-applications y ms-notifications guardan el estado en memoria.')
+param cosmosEndpoint string = ''
+param cosmosDatabase string = 'teamforme'
+@description('true cuando el estado está en Cosmos: los servicios con estado pueden escalar horizontalmente.')
+param persistentState bool = false
+
 var useExistingFrontend = !empty(frontendUrl)
 var useExistingEnvironment = !empty(existingEnvironmentName)
 
@@ -62,6 +68,18 @@ var dotnetEnv = [
   { name: 'APP_VERSION', value: imageTag }
 ]
 
+// Persistencia (fase 2): con Cosmos, los servicios con estado leen y escriben en la base de datos
+// con la misma identidad administrada (rol de datos de Cosmos, sin claves).
+var persistenceEnv = empty(cosmosEndpoint) ? [] : [
+  { name: 'Persistence__Provider', value: 'Cosmos' }
+  { name: 'Cosmos__Endpoint', value: cosmosEndpoint }
+  { name: 'Cosmos__Database', value: cosmosDatabase }
+]
+
+// Réplicas de los servicios con estado: 1 fija con estado en memoria; 1–3 con Cosmos.
+var statefulMax = persistentState ? 3 : 1
+var statefulRules = persistentState ? httpScaleRule : []
+
 var dotnetProbes = [
   { type: 'Liveness', httpGet: { path: '/health/live', port: 8080 }, periodSeconds: 10 }
   { type: 'Readiness', httpGet: { path: '/health/ready', port: 8080 }, periodSeconds: 5 }
@@ -95,10 +113,12 @@ var gatewayEnv = [
 // app.env (mismo motivo que gatewayEnv).
 var domainEnv = {
   gateway: gatewayEnv
-  'ms-applications': concat(dotnetEnv, [
+  'ms-applications': concat(dotnetEnv, persistenceEnv, [
     { name: 'Services__Teams', value: appUrl('ms-teams', environmentDomain) }
     { name: 'Services__Notifications', value: appUrl('ms-notifications', environmentDomain) }
   ])
+  'ms-teams': concat(dotnetEnv, persistenceEnv)
+  'ms-notifications': concat(dotnetEnv, persistenceEnv)
   // prometheus.aca.yml usa ${APPS_DOMAIN}; el entrypoint de la imagen lo sustituye al arrancar.
   prometheus: [
     { name: 'APPS_DOMAIN', value: environmentDomain }
@@ -111,7 +131,8 @@ var domainEnv = {
 }
 
 // Catálogo de apps. minReplicas 0 = "scale to zero": sin tráfico no consume (ni cobra) CPU.
-// Los servicios con estado en memoria (teams, applications, notifications) se fijan en 1 réplica.
+// Los servicios con estado (teams, applications, notifications) se fijan en 1 réplica mientras el
+// estado esté en memoria, y escalan a 3 cuando está en Cosmos DB (persistentState).
 //
 // ms-events es el servicio de demostración de los algoritmos de infraestructura:
 //   - revisions 'Multiple' (solo con multipleRevisions=true, en un entorno estándar): varias
@@ -159,8 +180,9 @@ var allApps = [
     cpu: '0.25'
     memory: '0.5Gi'
     min: 1
-    max: 1
-    rules: []
+    max: statefulMax
+    rules: statefulRules
+    // Se reemplaza por domainEnv en el loop (incluye la persistencia).
     env: dotnetEnv
     probes: dotnetProbes
     secrets: []
@@ -172,8 +194,9 @@ var allApps = [
     cpu: '0.25'
     memory: '0.5Gi'
     min: 1
-    max: 1
-    rules: []
+    max: statefulMax
+    rules: statefulRules
+    // Se reemplaza por domainEnv en el loop (incluye la persistencia).
     env: dotnetEnv
     probes: dotnetProbes
     secrets: []
@@ -185,8 +208,8 @@ var allApps = [
     cpu: '0.25'
     memory: '0.5Gi'
     min: 1
-    max: 1
-    rules: []
+    max: statefulMax
+    rules: statefulRules
     // Se define en domainEnv (depende del dominio del entorno).
     env: []
     probes: dotnetProbes

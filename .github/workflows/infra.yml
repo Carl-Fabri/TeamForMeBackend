@@ -26,6 +26,10 @@ on:
         description: "Tag ya publicado en ACR (redeploy o rollback). Vacío = construir uno nuevo."
         required: false
         default: ""
+      deploy_cosmos:
+        description: "Fase 2: estado de ms-teams, ms-applications y ms-notifications en Cosmos DB (nivel gratuito)"
+        type: boolean
+        default: true
       deploy_aks:
         description: "Desplegar también el módulo MS.Events en AKS"
         type: boolean
@@ -45,6 +49,7 @@ env:
   LOCATION: ${{ vars.AZURE_LOCATION || 'centralus' }}
   PREFIX: teamforme
   DEPLOY_AKS: ${{ inputs.deploy_aks && 'true' || 'false' }}
+  DEPLOY_COSMOS: ${{ inputs.deploy_cosmos && 'true' || 'false' }}
   FRONTEND_APP: ${{ vars.FRONTEND_APP || 'teamforme-frontend' }}
 
 jobs:
@@ -102,7 +107,7 @@ jobs:
           fi
           out=$(az deployment group create -g "$RESOURCE_GROUP" -n teamforme-base \
             -f cloud/infra/main.bicep -p cloud/infra/main.bicepparam \
-            -p deployApps=false prefix="$PREFIX" location="$LOCATION" deployAks="$DEPLOY_AKS" \
+            -p deployApps=false prefix="$PREFIX" location="$LOCATION" deployAks="$DEPLOY_AKS" deployCosmos="$DEPLOY_COSMOS" \
             --query properties.outputs -o json)
           echo "acr_name=$(jq -r .acrName.value <<<"$out")" >> "$GITHUB_OUTPUT"
           echo "acr_server=$(jq -r .acrLoginServer.value <<<"$out")" >> "$GITHUB_OUTPUT"
@@ -209,7 +214,7 @@ jobs:
           for attempt in 1 2 3; do
             if out=$(az deployment group create -g "$RESOURCE_GROUP" -n teamforme-apps \
                 -f cloud/infra/main.bicep -p cloud/infra/main.bicepparam \
-                -p deployApps=true imageTag="$TAG" prefix="$PREFIX" location="$LOCATION" deployAks="$DEPLOY_AKS" \
+                -p deployApps=true imageTag="$TAG" prefix="$PREFIX" location="$LOCATION" deployAks="$DEPLOY_AKS" deployCosmos="$DEPLOY_COSMOS" \
                    frontendUrl="$FRONTEND_URL" existingEnvironmentName="$EXISTING_ENV" \
                 --query properties.outputs -o json 2>deploy-error.log); then
               break

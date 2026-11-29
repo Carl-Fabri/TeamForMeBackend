@@ -36,9 +36,18 @@ Equivalentes a `teams.mock.ts`: un equipo con cupo, uno lleno (`team-pixel-forge
 
 El dashboard de Grafana calcula la ocupación con `filled / capacity` (verde < 80 %, naranja, rojo = lleno).
 
-## Escalado
-**Vertical** (1 réplica): el estado vive en memoria. Para subir capacidad se aumenta CPU/RAM de la
-réplica (`cpu: 0.25 → 0.5`, `memory: 0.5Gi → 1Gi` en Container Apps).
+## Persistencia y escalado (fase 2)
+Dos implementaciones de `ITeamRepository` (`TeamRepository.cs`), elegidas con `Persistence:Provider`:
+
+| Proveedor | Dónde | Réplicas | Reserva de cupo |
+|---|---|---|---|
+| `Memory` (por defecto: Docker Compose y pruebas) | `TeamStore` | 1 (escalado **vertical**) | `lock` en memoria |
+| `Cosmos` (Azure, `deployCosmos=true`) | contenedor `teams`, partición `/id` | 1–3 (escalado **horizontal**, KEDA HTTP) | Patch condicional en el servidor: `Increment("/filled", 1)` con `FROM c WHERE c.filled < c.capacity` (412 → `team_full`) |
+
+Con Cosmos, la semilla se inserta solo si el contenedor está vacío. Plan completo:
+[PLAN-FASE2-COSMOS.md](../despliegue/PLAN-FASE2-COSMOS.md).
+
+Antes de la fase 2 se describía así la forma de hacerlo horizontal (se conserva como referencia):
 
 ### Cómo hacerlo horizontal
 1. Persistir equipos en **Azure Database for PostgreSQL Flexible Server** (o Cosmos DB).

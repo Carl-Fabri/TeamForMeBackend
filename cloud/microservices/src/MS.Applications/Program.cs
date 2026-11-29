@@ -10,7 +10,16 @@ using TeamForMe.Shared;
 var builder = WebApplication.CreateBuilder(args);
 builder.AddCloudDefaults("ms-applications");
 
-builder.Services.AddSingleton<ApplicationStore>();
+// Persistencia (fase 2, docs/despliegue/PLAN-FASE2-COSMOS.md): memoria (1 réplica) o Cosmos DB (varias).
+if (builder.Configuration.UsesCosmos())
+{
+    builder.AddTeamForMeCosmos();
+    builder.Services.AddSingleton<IApplicationRepository, CosmosApplicationRepository>();
+}
+else
+{
+    builder.Services.AddSingleton<IApplicationRepository, ApplicationStore>();
+}
 builder.Services.AddHostedService<ApplicationResolver>();
 
 // Clientes HTTP con resiliencia (TeamForMe.Shared/Resilience.cs): timeouts, reintentos con
@@ -35,7 +44,7 @@ builder.Services.AddHttpClient<NotificationsClient>((sp, client) =>
 var app = builder.Build();
 app.MapCloudDefaults();
 
-app.MapPost("/applications", (CreateApplicationInput input, HttpRequest req, TeamsClient teams, ApplicationStore store, CancellationToken ct) =>
+app.MapPost("/applications", (CreateApplicationInput input, HttpRequest req, TeamsClient teams, IApplicationRepository store, CancellationToken ct) =>
     ApplicationEndpoints.Create(input, req, teams, store, ct))
     .WithTags("Postulaciones")
     .WithSummary("Crear una postulación")
@@ -45,7 +54,7 @@ app.MapPost("/applications", (CreateApplicationInput input, HttpRequest req, Tea
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status409Conflict);
 
-app.MapPost("/teams/{teamId}/applications", (string teamId, CreateApplicationInput input, HttpRequest req, TeamsClient teams, ApplicationStore store, CancellationToken ct) =>
+app.MapPost("/teams/{teamId}/applications", (string teamId, CreateApplicationInput input, HttpRequest req, TeamsClient teams, IApplicationRepository store, CancellationToken ct) =>
     ApplicationEndpoints.Create(input with { TeamId = teamId }, req, teams, store, ct))
     .WithTags("Postulaciones")
     .WithSummary("Postularse a un equipo")
@@ -55,8 +64,8 @@ app.MapPost("/teams/{teamId}/applications", (string teamId, CreateApplicationInp
     .Produces(StatusCodes.Status404NotFound)
     .Produces(StatusCodes.Status409Conflict);
 
-app.MapGet("/applications/{id}", (string id, ApplicationStore store) =>
-    store.Find(id) is { } found ? Results.Ok(found) : Results.NotFound())
+app.MapGet("/applications/{id}", async (string id, IApplicationRepository store, CancellationToken ct) =>
+    await store.FindAsync(id, ct) is { } found ? Results.Ok(found) : Results.NotFound())
     .WithTags("Postulaciones")
     .WithSummary("Estado de una postulación")
     .WithDescription("Consultar periódicamente (polling) hasta que `status` deje de ser `pending`.")
@@ -66,17 +75,17 @@ app.MapGet("/applications/{id}", (string id, ApplicationStore store) =>
 // --- API interna: copias de seguridad (plan de contingencia, fase 1) ---
 var internalApi = app.MapInternalGroup();
 
-internalApi.MapGet("/export", (ApplicationStore store) =>
-    Results.Ok(BackupEnvelope<ApplicationStore.Entry>.Create("ms-applications", store.Snapshot())));
+internalApi.MapGet("/export", async (IApplicationRepository store, CancellationToken ct) =>
+    Results.Ok(BackupEnvelope<ApplicationStore.Entry>.Create("ms-applications", await store.SnapshotAsync(ct))));
 
-internalApi.MapPost("/import", (BackupEnvelope<ApplicationStore.Entry> backup, ApplicationStore store) =>
+internalApi.MapPost("/import", async (BackupEnvelope<ApplicationStore.Entry> backup, IApplicationRepository store, CancellationToken ct) =>
 {
     var error = backup.ValidateFor("ms-applications") ?? ApplicationStore.Validate(backup.Items);
     if (error is not null)
     {
         return Results.BadRequest(new { error = "invalid_backup", message = error });
     }
-    store.Restore(backup.Items);
+    await store.RestoreAsync(backup.Items, ct);
     return Results.Ok(new { restored = backup.Items.Count, exportedAt = backup.ExportedAt });
 });
 
@@ -96,7 +105,7 @@ public static class ApplicationEndpoints
         "teamforme_applications_team_full_total", "Postulaciones rechazadas al instante por equipo lleno.", "team_id");
 
     public static async Task<IResult> Create(
-        CreateApplicationInput input, HttpRequest req, TeamsClient teams, ApplicationStore store, CancellationToken ct)
+        CreateApplicationInput input, HttpRequest req, TeamsClient teams, IApplicationRepository store, CancellationToken ct)
     {
         var errors = Validate(input);
         if (errors.Count > 0)
@@ -115,7 +124,7 @@ public static class ApplicationEndpoints
         }
 
         var userId = req.Headers["X-User-Id"].FirstOrDefault() ?? "u-1";
-        var created = store.Add(input, userId, seat.AlwaysRejects);
+        var created = await store.AddAsync(input, userId, seat.AlwaysRejects, ct);
         Created.WithLabels(input.TeamId).Inc();
         return Results.Created($"/applications/{created.Id}", created);
     }
@@ -140,10 +149,12 @@ public static class ApplicationEndpoints
     }
 }
 
-public sealed class ApplicationStore
+/// <summary>Implementación en memoria (desarrollo, Docker Compose y pruebas): una sola réplica.</summary>
+public sealed class ApplicationStore : IApplicationRepository
 {
-    private static readonly Gauge Pending = Metrics.CreateGauge(
+    internal static readonly Gauge PendingGauge = Metrics.CreateGauge(
         "teamforme_applications_pending", "Postulaciones pendientes de resolución (cola de trabajo).");
+    private static Gauge Pending => PendingGauge;
 
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
     private readonly TimeSpan _resolveDelay;
@@ -153,14 +164,21 @@ public sealed class ApplicationStore
         _resolveDelay = TimeSpan.FromSeconds(config.GetValue("Applications:ResolveDelaySeconds", 6));
     }
 
-    public ApplicationModel Add(CreateApplicationInput input, string userId, bool alwaysRejects)
+    /// <summary>Postulación nueva en estado pending (compartido con la implementación de Cosmos).</summary>
+    internal static Entry NewEntry(CreateApplicationInput input, string userId, bool alwaysRejects, TimeSpan resolveDelay)
     {
         var model = new ApplicationModel(
             $"app-{Guid.NewGuid():N}"[..16], input.TeamId, userId, input.FullName.Trim(), input.Email.Trim(),
             input.Role.Trim(), input.Motivation.Trim(), "pending", DateTimeOffset.UtcNow.ToString("O"));
-        _entries[model.Id] = new Entry(model, DateTimeOffset.UtcNow + _resolveDelay, alwaysRejects);
+        return new Entry(model, DateTimeOffset.UtcNow + resolveDelay, alwaysRejects);
+    }
+
+    public ApplicationModel Add(CreateApplicationInput input, string userId, bool alwaysRejects)
+    {
+        var entry = NewEntry(input, userId, alwaysRejects, _resolveDelay);
+        _entries[entry.Model.Id] = entry;
         Pending.Inc();
-        return model;
+        return entry.Model;
     }
 
     public ApplicationModel? Find(string id) => _entries.TryGetValue(id, out var e) ? e.Model : null;
@@ -214,6 +232,21 @@ public sealed class ApplicationStore
         Pending.Set(entries.Count(e => e.Model.Status == "pending"));
     }
 
+    // --- IApplicationRepository (en memoria las operaciones son síncronas) ---
+    Task<ApplicationModel> IApplicationRepository.AddAsync(CreateApplicationInput input, string userId, bool alwaysRejects, CancellationToken ct) =>
+        Task.FromResult(Add(input, userId, alwaysRejects));
+    Task<ApplicationModel?> IApplicationRepository.FindAsync(string id, CancellationToken ct) => Task.FromResult(Find(id));
+    Task<IReadOnlyList<Entry>> IApplicationRepository.DuePendingAsync(DateTimeOffset now, CancellationToken ct) => Task.FromResult(DuePending(now));
+    Task<bool> IApplicationRepository.TryResolveAsync(Entry entry, string status, CancellationToken ct) => Task.FromResult(TryResolve(entry, status));
+    Task<int> IApplicationRepository.CountPendingAsync(CancellationToken ct) =>
+        Task.FromResult(_entries.Values.Count(e => e.Model.Status == "pending"));
+    Task<IReadOnlyList<Entry>> IApplicationRepository.SnapshotAsync(CancellationToken ct) => Task.FromResult(Snapshot());
+    Task IApplicationRepository.RestoreAsync(IReadOnlyList<Entry> entries, CancellationToken ct)
+    {
+        Restore(entries);
+        return Task.CompletedTask;
+    }
+
     public sealed record Entry(ApplicationModel Model, DateTimeOffset DueAt, bool AlwaysRejects);
 }
 
@@ -223,7 +256,7 @@ public sealed class ApplicationStore
 /// número de workers escalaría según la longitud de la cola (KEDA).
 /// </summary>
 public sealed class ApplicationResolver(
-    ApplicationStore store, IServiceScopeFactory scopes, ILogger<ApplicationResolver> logger) : BackgroundService
+    IApplicationRepository store, IServiceScopeFactory scopes, ILogger<ApplicationResolver> logger) : BackgroundService
 {
     private static readonly Counter Resolved = Metrics.CreateCounter(
         "teamforme_applications_resolved_total", "Postulaciones resueltas por estado.", "status");
@@ -231,18 +264,33 @@ public sealed class ApplicationResolver(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        var tick = 0;
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            foreach (var entry in store.DuePending(DateTimeOffset.UtcNow))
+            try
             {
-                // Regla determinista: los equipos marcados "alwaysRejects" rechazan; el resto acepta.
-                var status = entry.AlwaysRejects ? "rejected" : "accepted";
-                if (!store.TryResolve(entry, status))
+                foreach (var entry in await store.DuePendingAsync(DateTimeOffset.UtcNow, stoppingToken))
                 {
-                    continue;
+                    // Regla determinista: los equipos marcados "alwaysRejects" rechazan; el resto acepta.
+                    var status = entry.AlwaysRejects ? "rejected" : "accepted";
+                    // Con varias réplicas todas ven la misma postulación vencida; la escritura
+                    // condicional deja ganar a una sola, que es la única que avisa y libera el cupo.
+                    if (!await store.TryResolveAsync(entry, status, stoppingToken))
+                    {
+                        continue;
+                    }
+                    Resolved.WithLabels(status).Inc();
+                    await NotifyAsync(entry.Model with { Status = status }, stoppingToken);
                 }
-                Resolved.WithLabels(status).Inc();
-                await NotifyAsync(entry.Model with { Status = status }, stoppingToken);
+                if (++tick % 15 == 0)
+                {
+                    await store.CountPendingAsync(stoppingToken); // gauge con el valor de la base
+                }
+            }
+            // Base de datos no disponible: se reintenta en el siguiente ciclo sin tumbar el worker.
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "Ciclo del worker fallido; se reintenta");
             }
         }
     }

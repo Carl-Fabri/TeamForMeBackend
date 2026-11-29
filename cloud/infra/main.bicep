@@ -39,6 +39,11 @@ param grafanaAdminPassword string
 @description('objectId del usuario que despliega (az ad signed-in-user show --query id -o tsv).')
 param deployerPrincipalId string = ''
 
+@description('Fase 2: estado de ms-teams, ms-applications y ms-notifications en Cosmos DB (nivel gratuito).')
+param deployCosmos bool = false
+@description('Nivel gratuito de Cosmos. false solo si la suscripción ya usa el nivel gratuito en otra cuenta.')
+param cosmosFreeTier bool = true
+
 param deployAks bool = false
 param deployVm bool = false
 param deployVmss bool = false
@@ -98,6 +103,17 @@ module backupStorage 'modules/backup-storage.bicep' = {
   }
 }
 
+// Estado de los servicios con datos (plan de contingencia, fase 2).
+module cosmos 'modules/cosmos.bicep' = if (deployCosmos) {
+  name: 'cosmos'
+  params: {
+    location: location
+    name: 'cosmos-${prefix}-${suffix}'
+    dataPrincipalId: identity.outputs.principalId
+    enableFreeTier: cosmosFreeTier
+  }
+}
+
 // Referencia al vault para leer secretos en el despliegue (Key Vault reference de ARM).
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
   name: keyVaultName
@@ -120,6 +136,8 @@ module containerApps 'modules/containerapps.bicep' = if (deployApps) {
     frontendUrl: frontendUrl
     existingEnvironmentName: existingEnvironmentName
     multipleRevisions: multipleRevisions
+    cosmosEndpoint: deployCosmos ? cosmos!.outputs.endpoint : ''
+    persistentState: deployCosmos
   }
 }
 
@@ -158,6 +176,7 @@ output acrLoginServer string = registry.outputs.loginServer
 output keyVaultName string = keyVault.outputs.name
 output keyVaultUri string = keyVault.outputs.uri
 output backupStorageName string = backupStorage.outputs.name
+output cosmosAccountName string = deployCosmos ? cosmos!.outputs.name : ''
 output identityClientId string = identity.outputs.clientId
 output gatewayUrl string = deployApps ? containerApps!.outputs.gatewayUrl : ''
 output grafanaUrl string = deployApps ? containerApps!.outputs.grafanaUrl : ''

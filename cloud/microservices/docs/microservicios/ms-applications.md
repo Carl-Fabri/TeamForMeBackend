@@ -60,7 +60,15 @@ cupo no es idempotente: un reintento podría reservar dos.
 | `teamforme_applications_pending` | gauge | **Longitud de la cola** de trabajo |
 
 ## Escalado y evolución
-Hoy: 1 réplica (estado en memoria + worker). Evolución recomendada:
+**Persistencia (fase 2):** `Persistence:Provider=Cosmos` guarda las postulaciones en el contenedor
+`applications` (partición `/id`) y permite 1–3 réplicas. El worker de cada réplica consulta las
+pendientes vencidas (`model.status = 'pending' AND dueAtMs <= ahora`, 50 por ciclo) y las resuelve
+con un patch condicional (`FROM c WHERE c.model.status = 'pending'`): solo una réplica gana, así que
+cada postulación genera un único aviso y como mucho una liberación de cupo. El gauge
+`teamforme_applications_pending` se recalcula en la base cada 15 s. Con `Memory` (por defecto)
+sigue siendo 1 réplica. Ver [PLAN-FASE2-COSMOS.md](../despliegue/PLAN-FASE2-COSMOS.md).
+
+Evolución recomendada:
 1. Publicar `ApplicationCreated` en **Azure Service Bus** (cola).
 2. Separar el worker en una Container App/Job propio con **regla KEDA `azure-servicebus`**:
    réplicas = mensajes en cola / 10. Escala a 0 cuando no hay postulaciones.

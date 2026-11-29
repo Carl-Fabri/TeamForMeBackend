@@ -2,25 +2,34 @@ using Prometheus;
 using TeamForMe.Shared;
 
 // MS.Teams — equipos de cada evento y control de aforo.
-// Guarda estado mutable (cupos ocupados) en memoria, por lo que se ejecuta con UNA réplica
-// (escalado vertical). Para escalar horizontalmente habría que mover el estado a una base
-// de datos compartida (ver microservices/docs/microservicios/ms-teams.md).
+// Persistence:Provider=Memory (por defecto): estado en memoria, UNA réplica (escalado vertical).
+// Persistence:Provider=Cosmos: estado en Cosmos DB, varias réplicas (escalado horizontal).
+// Ver docs/despliegue/PLAN-FASE2-COSMOS.md.
 var builder = WebApplication.CreateBuilder(args);
 builder.AddCloudDefaults("ms-teams");
-builder.Services.AddSingleton<TeamStore>();
+if (builder.Configuration.UsesCosmos())
+{
+    builder.AddTeamForMeCosmos();
+    builder.Services.AddSingleton<ITeamRepository, CosmosTeamRepository>();
+}
+else
+{
+    builder.Services.AddSingleton<ITeamRepository, TeamStore>();
+}
 
 var app = builder.Build();
 app.MapCloudDefaults();
+await app.Services.GetRequiredService<ITeamRepository>().InitializeAsync();
 
-app.MapGet("/events/{eventId}/teams", (string eventId, TeamStore store) =>
-    Results.Ok(store.ByEvent(eventId).Select(TeamModel.FromState)))
+app.MapGet("/events/{eventId}/teams", async (string eventId, ITeamRepository store, CancellationToken ct) =>
+    Results.Ok((await store.ByEventAsync(eventId, ct)).Select(TeamModel.FromState)))
     .WithTags("Equipos")
     .WithSummary("Equipos de un evento")
     .WithDescription("Equipos con su aforo (filled/capacity). Los equipos privados devuelven `members: []`.")
     .Produces<IEnumerable<TeamModel>>();
 
-app.MapGet("/teams/{teamId}", (string teamId, TeamStore store) =>
-    store.Find(teamId) is { } team ? Results.Ok(TeamModel.FromState(team)) : Results.NotFound())
+app.MapGet("/teams/{teamId}", async (string teamId, ITeamRepository store, CancellationToken ct) =>
+    await store.FindAsync(teamId, ct) is { } team ? Results.Ok(TeamModel.FromState(team)) : Results.NotFound())
     .WithTags("Equipos")
     .WithSummary("Obtener un equipo")
     .Produces<TeamModel>()
@@ -29,28 +38,28 @@ app.MapGet("/teams/{teamId}", (string teamId, TeamStore store) =>
 // --- API interna (servicio a servicio, protegida con X-Internal-Key desde Key Vault) ---
 var internalApi = app.MapInternalGroup();
 
-internalApi.MapPost("/teams/{teamId}/reserve", (string teamId, TeamStore store) => store.Reserve(teamId) switch
+internalApi.MapPost("/teams/{teamId}/reserve", async (string teamId, ITeamRepository store, CancellationToken ct) => await store.ReserveAsync(teamId, ct) switch
 {
     ReserveResult.Reserved r => Results.Ok(r.Seat),
     ReserveResult.Full => Results.Conflict(new { error = "team_full", message = "Equipo lleno", teamId }),
     _ => Results.NotFound(),
 });
 
-internalApi.MapPost("/teams/{teamId}/release", (string teamId, TeamStore store) =>
-    store.Release(teamId) ? Results.NoContent() : Results.NotFound());
+internalApi.MapPost("/teams/{teamId}/release", async (string teamId, ITeamRepository store, CancellationToken ct) =>
+    await store.ReleaseAsync(teamId, ct) ? Results.NoContent() : Results.NotFound());
 
 // Copias de seguridad (plan de contingencia, fase 1): estado completo de los equipos.
-internalApi.MapGet("/export", (TeamStore store) =>
-    Results.Ok(BackupEnvelope<TeamState>.Create("ms-teams", store.Snapshot())));
+internalApi.MapGet("/export", async (ITeamRepository store, CancellationToken ct) =>
+    Results.Ok(BackupEnvelope<TeamState>.Create("ms-teams", await store.SnapshotAsync(ct))));
 
-internalApi.MapPost("/import", (BackupEnvelope<TeamState> backup, TeamStore store) =>
+internalApi.MapPost("/import", async (BackupEnvelope<TeamState> backup, ITeamRepository store, CancellationToken ct) =>
 {
     var error = backup.ValidateFor("ms-teams") ?? TeamStore.Validate(backup.Items);
     if (error is not null)
     {
         return Results.BadRequest(new { error = "invalid_backup", message = error });
     }
-    store.Restore(backup.Items);
+    await store.RestoreAsync(backup.Items, ct);
     return Results.Ok(new { restored = backup.Items.Count, exportedAt = backup.ExportedAt });
 });
 
@@ -91,7 +100,8 @@ public abstract record ReserveResult
     public sealed record NotFound : ReserveResult;
 }
 
-public sealed class TeamStore
+/// <summary>Implementación en memoria (desarrollo, Docker Compose y pruebas): una sola réplica.</summary>
+public sealed class TeamStore : ITeamRepository
 {
     private static readonly Gauge SeatsFilled = Metrics.CreateGauge(
         "teamforme_team_seats_filled", "Cupos ocupados por equipo.", "team_id", "event_id");
@@ -194,6 +204,19 @@ public sealed class TeamStore
         }
     }
 
+    // --- ITeamRepository (en memoria las operaciones son síncronas) ---
+    Task ITeamRepository.InitializeAsync(CancellationToken ct) => Task.CompletedTask;
+    Task<IReadOnlyList<TeamState>> ITeamRepository.ByEventAsync(string eventId, CancellationToken ct) => Task.FromResult(ByEvent(eventId));
+    Task<TeamState?> ITeamRepository.FindAsync(string id, CancellationToken ct) => Task.FromResult(Find(id));
+    Task<ReserveResult> ITeamRepository.ReserveAsync(string id, CancellationToken ct) => Task.FromResult(Reserve(id));
+    Task<bool> ITeamRepository.ReleaseAsync(string id, CancellationToken ct) => Task.FromResult(Release(id));
+    Task<IReadOnlyList<TeamState>> ITeamRepository.SnapshotAsync(CancellationToken ct) => Task.FromResult(Snapshot());
+    Task ITeamRepository.RestoreAsync(IReadOnlyList<TeamState> teams, CancellationToken ct)
+    {
+        Restore(teams);
+        return Task.CompletedTask;
+    }
+
     private static TeamState Clone(TeamState t) => new()
     {
         Id = t.Id,
@@ -207,14 +230,14 @@ public sealed class TeamStore
         AlwaysRejects = t.AlwaysRejects,
     };
 
-    private static void Publish(TeamState t)
+    internal static void Publish(TeamState t)
     {
         SeatsFilled.WithLabels(t.Id, t.EventId).Set(t.Filled);
         SeatsCapacity.WithLabels(t.Id, t.EventId).Set(t.Capacity);
     }
 
     /// <summary>Datos semilla equivalentes a <c>teams.mock.ts</c> del frontend.</summary>
-    private static IEnumerable<TeamState> Seed() =>
+    internal static IEnumerable<TeamState> Seed() =>
     [
         new() { Id = "team-cloud-cats", EventId = "evt-hackcloud-2026", Name = "Cloud Cats", Tag = "Backend Cloud",
             Capacity = 5, Filled = 3,
